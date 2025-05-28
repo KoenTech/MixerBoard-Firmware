@@ -1,11 +1,16 @@
 #include "bsp/board_api.h"
 #include "hardware/adc.h"
 #include "hardware/gpio.h"
+#include "hardware/pwm.h"
+#include "hardware/sync.h"
+#include "pico/multicore.h"
 #include "tusb.h"
 #include "tusb_config.h"
+#include <hardware/structs/io_bank0.h>
+#include <hardware/sync/spin_lock.h>
+#include <pico/time.h>
 #include <stdint.h>
 #include <stdlib.h>
-#include <sys/types.h>
 
 /* This MIDI example send sequence of note (on/off) repeatedly. To test on PC,
  * you need to install synth software and midi connection management software.
@@ -28,16 +33,130 @@
 #define FADER_2_ADC 3
 #define FADER_3_ADC 4
 #define FADER_4_ADC 5
+
+#define FADER_0_MOTOR_IN1 36 // down
+#define FADER_0_MOTOR_IN2 37 // up
+
+#define FADER_1_MOTOR_IN1 34
+#define FADER_1_MOTOR_IN2 35
+
+#define FADER_2_MOTOR_IN1 32
+#define FADER_2_MOTOR_IN2 33
+
+#define FADER_3_MOTOR_IN1 30
+#define FADER_3_MOTOR_IN2 31
+
+#define FADER_4_MOTOR_IN1 28
+#define FADER_4_MOTOR_IN2 29
+
+#define FADER_MOTOR_OFFSET 36 // first PWM pin
+
+volatile uint16_t adc_values[5] = {0, 0, 0, 0, 0};
+volatile uint16_t motor_targets[5] = {0, 0, 0, 0, 0};
+volatile uint8_t motor_moving = 0;
+
+static spin_lock_t *motor_lock;
+
+// Motor functions
+static inline void set_motor_moving(uint8_t index, bool is_moving) {
+  uint32_t flags = spin_lock_blocking(motor_lock);
+  if (is_moving) {
+    motor_moving |= (1 << index);
+  } else {
+    motor_moving &= ~(1 << index);
+  }
+  spin_unlock(motor_lock, flags);
+}
+
+static inline bool is_motor_moving(uint8_t index) {
+  return ((motor_moving & (1 << index)) != 0);
+}
+
+static inline void set_fader_target(uint8_t index, uint16_t target) {
+  uint32_t flags = spin_lock_blocking(motor_lock);
+  motor_targets[index] = target;
+  motor_moving |= (1 << index);
+  spin_unlock(motor_lock, flags);
+}
+
+static inline uint get_first_motor_pin(uint8_t index) {
+  return FADER_MOTOR_OFFSET - 2 * index;
+}
+
+static inline uint16_t velocity_curve(int16_t delta) {
+  if (delta > 1 << 12) {
+    delta = 1 << 12;
+  } else if (delta < -(1 << 12)) {
+    delta = -(1 << 12);
+  }
+
+  uint32_t square = delta * delta / 50;
+  if (square > 16000) {
+    square = 16000;
+  }
+  uint16_t level = 48000 + square;
+  return level >> 6;
+}
+
+static inline void set_motors_enabled(bool enabled) {
+  gpio_put(MOTOR_ENABLE, enabled);
+}
+static void drive_motor(uint8_t index, int16_t velocity) {
+  uint slice_num = pwm_gpio_to_slice_num(get_first_motor_pin(index));
+
+  if (velocity == 0) {
+    pwm_set_chan_level(slice_num, PWM_CHAN_A, 0);
+    pwm_set_chan_level(slice_num, PWM_CHAN_B, 0);
+    return;
+  }
+
+  uint16_t level = velocity_curve(velocity); // 50%
+  // uint16_t level = 50000;
+
+  if (velocity > 0) {
+    pwm_set_chan_level(slice_num, PWM_CHAN_A, 0);
+    pwm_set_chan_level(slice_num, PWM_CHAN_B, level);
+  } else {
+
+    pwm_set_chan_level(slice_num, PWM_CHAN_A, level);
+    pwm_set_chan_level(slice_num, PWM_CHAN_B, 0);
+  }
+}
+
 //--------------------------------------------------------------------+
 // MACRO CONSTANT TYPEDEF PROTYPES
 //--------------------------------------------------------------------+
 
 void midi_task(void);
+void core1_task();
 
 void init_motor_pins() {
   gpio_init(MOTOR_ENABLE);
   gpio_set_dir(MOTOR_ENABLE, GPIO_OUT);
   gpio_put(MOTOR_ENABLE, false);
+
+  for (int i = 0; i < 4; i++) {
+    uint pin1 = get_first_motor_pin(i);
+    uint pin2 = pin1 + 1;
+
+    gpio_init(pin1);
+    gpio_init(pin2);
+    gpio_set_function(pin1, GPIO_FUNC_PWM);
+    gpio_set_function(pin2, GPIO_FUNC_PWM);
+
+    uint slice_num =
+        pwm_gpio_to_slice_num(pin1); // assumes same slice for one motor
+
+    pwm_config config = pwm_get_default_config();
+
+    pwm_config_set_wrap(&config, 1024);
+    pwm_config_set_clkdiv(&config, 2.f);
+
+    pwm_set_chan_level(slice_num, PWM_CHAN_A, 0);
+    pwm_set_chan_level(slice_num, PWM_CHAN_B, 0);
+
+    pwm_init(slice_num, &config, true);
+  }
 }
 
 void init_adc_pins() {
@@ -55,6 +174,10 @@ int main(void) {
 
   init_adc_pins();
   init_motor_pins();
+
+  motor_lock = spin_lock_instance(spin_lock_claim_unused(true));
+  multicore_launch_core1(core1_task);
+
   // init device stack on configured roothub port
   tusb_rhport_init_t dev_init = {.role = TUSB_ROLE_DEVICE,
                                  .speed = TUSB_SPEED_AUTO};
@@ -94,16 +217,13 @@ uint8_t scale_12bit_to_midi(uint16_t input12bit) {
   return (uint8_t)((input12bit * 127UL) / 4095UL);
 }
 
-volatile uint16_t adc_values[5] = {0, 0, 0, 0, 0};
-volatile uint8_t motor_moving = 0;
-
 //--------------------------------------------------------------------+
 // MIDI Task
 //--------------------------------------------------------------------+
 
 void midi_task(void) {
   static uint32_t start_ms = 0;
-  static u_int32_t adc_buffer = 0;
+  static uint32_t adc_buffer = 0;
   static uint16_t prev_values[4] = {0, 0, 0, 0};
 
   uint8_t const cable_num = 0; // MIDI jack associated with USB endpoint
@@ -115,6 +235,9 @@ void midi_task(void) {
   while (tud_midi_available()) {
     uint8_t packet[4];
     tud_midi_packet_read(packet);
+    if (packet[1] == (0xB0 | channel) && packet[2] > 101 && packet[2] < 106) {
+      set_fader_target(packet[2] - 102, (uint16_t)(packet[3] << 5));
+    }
   }
 
   // send note periodically
@@ -123,22 +246,30 @@ void midi_task(void) {
   }
   start_ms += 20;
 
-  u_int16_t fader_result;
+  uint16_t fader_result;
   for (int i = 0; i < 4; i++) {
     fader_result = adc_values[i];
     if (abs(fader_result - prev_values[i]) < 32) {
       continue;
+    } else if (is_motor_moving(i)) {
+      prev_values[i] = fader_result;
+      continue;
     }
     prev_values[i] = fader_result;
     // Send Note On for current position at full velocity (127) on channel 1.
-    uint8_t note_on[3] = {0xB0 | channel, 0x01 + i,
+    uint8_t note_on[3] = {0xB0 | channel, 102 + i,
                           scale_12bit_to_midi(fader_result)};
     tud_midi_stream_write(cable_num, note_on, 3);
   }
+
+  // DEMO: bind fader 0 to fader 1
+  // if (abs(adc_values[0] - adc_values[1]) > 450) {
+  //  set_fader_target(0, adc_values[1]);
+  //}
 }
 
 void core1_task() {
-  u_int32_t adc_buffer;
+  uint32_t adc_buffer;
   while (1) {
     // ADC update loop
     for (int i = 0; i < 4; i++) {
@@ -151,9 +282,27 @@ void core1_task() {
 
     // Motor updates
     for (int i = 0; i < 4; i++) {
-      if (motor_moving & (1 << i)) {
-        // motor control loop
+      if (is_motor_moving(i)) {
+        set_motors_enabled(true); // enable motor drivers
+        uint16_t target = motor_targets[i];
+
+        int16_t delta = (int16_t)target - (int16_t)adc_values[i];
+        if (abs(delta) > 40) {
+          drive_motor(i, delta);
+        } else {
+          // Motor reached target
+          drive_motor(i, 0);
+          set_motor_moving(i, false);
+        }
+      } else {
+        drive_motor(i, 0);
       }
     }
+
+    if (motor_moving == 0) {
+      set_motors_enabled(false);
+    }
+
+    sleep_ms(1);
   }
 }
